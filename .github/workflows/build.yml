@@ -18,8 +18,17 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: 配置 Android SDK
-        uses: android-actions/setup-android@v3
+      # runner 自带 Android SDK，但默认的 setup-android 会去找已下架的 tools 包
+      # 这里直接复用预装 SDK，只补装我们需要的 platform 和 build-tools
+      - name: 准备 Android SDK
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" 2>&1 | tail -3 || true
+          echo "--- 已安装平台 ---"
+          ls "$SDK/platforms" || true
 
       - name: 安装 Gradle 8.9
         uses: gradle/actions/setup-gradle@v3
@@ -34,3 +43,4 @@ jobs:
         with:
           name: lx-verify-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
