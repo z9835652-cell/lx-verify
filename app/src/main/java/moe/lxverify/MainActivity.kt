@@ -101,15 +101,16 @@ class MainActivity : AppCompatActivity() {
         } else {
             """{"source":"$src","action":"musicUrl","info":{"type":"music","musicInfo":{"songmid":"test123","name":"测试歌曲","singer":"测试歌手"}}}"""
         }
-        Thread {
-            val ret = engine.dispatch("request", info)
-            runOnUiThread {
-                append("返回: ${ret?.take(600)}")
-                if (ret != null && ret != "__NO_HANDLER__" && !ret.startsWith("__ERROR__")) {
-                    append("✓ 桥接链路通")
-                }
+        engine.dispatch("request", info) { ret ->
+            append("返回: ${ret?.take(600)}")
+            when {
+                ret == null -> append("✗ 没有拿到返回")
+                ret == "__NO_HANDLER__" -> append("✗ 插件没注册 request 处理器")
+                ret.startsWith("__ERROR__") -> append("✗ 插件内部报错: ${ret.removePrefix("__ERROR__")}")
+                ret == "__PROMISE__" -> append("⚠ 插件返回了 Promise，需要 await 支持")
+                else -> append("✓ 桥接链路通")
             }
-        }.start()
+        }
     }
 
     override fun onDestroy() {
