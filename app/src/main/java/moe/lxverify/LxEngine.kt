@@ -74,13 +74,22 @@ class LxEngine(private val activity: Activity) {
     }
   };
 
-  globalThis.__lxDispatch = function(name, dataJson) {
+  globalThis.__lxDispatch = function(name, dataJson, token) {
     var fn = handlers[name];
     if (typeof fn !== 'function') return '__NO_HANDLER__';
     try {
       var data = dataJson ? JSON.parse(dataJson) : null;
       var ret = fn(data);
-      if (ret && typeof ret.then === 'function') return '__PROMISE__';
+      if (ret && typeof ret.then === 'function') {
+        // 真实音源基本都是 async 函数，结果必须异步回传
+        ret.then(function(v) {
+          try { AndroidBridge.onAsyncResult(token, '', JSON.stringify(v === undefined ? null : v)); } catch(e) {}
+        }).catch(function(e) {
+          var msg = (e && e.message) ? e.message : String(e);
+          try { AndroidBridge.onAsyncResult(token, msg, ''); } catch(e2) {}
+        });
+        return '__ASYNC__';
+      }
       return JSON.stringify(ret === undefined ? null : ret);
     } catch(e) {
       return '__ERROR__' + String(e);
@@ -104,6 +113,15 @@ class LxEngine(private val activity: Activity) {
         fun onSend(name: String?, data: String?) {
             log("← send($name) ${data?.take(200) ?: ""}")
             if (name == "inited") parseInited(data)
+        }
+
+        @JavascriptInterface
+        fun onAsyncResult(token: String?, err: String?, data: String?) {
+            val cb = pendingDispatch.remove(token) ?: return
+            log("← async ${data?.take(300) ?: ("错误: " + err)}")
+            activity.runOnUiThread {
+                if (!err.isNullOrEmpty()) cb("__ERROR__$err") else cb(data)
+            }
         }
 
         @JavascriptInterface
@@ -217,12 +235,17 @@ class LxEngine(private val activity: Activity) {
         }
     }
 
-    /** 异步派发给插件 */
+    private val pendingDispatch = java.util.concurrent.ConcurrentHashMap<String, (String?) -> Unit>()
+    private var dispatchSeq = 0
+
+    /** 派发给插件；同步结果直接回，Promise 结果走 onAsyncResult */
     fun dispatch(name: String, dataJson: String, cb: (String?) -> Unit) {
-        eval("__lxDispatch(${quote(name)}, ${quote(dataJson)})") { ret ->
-            // evaluateJavascript 返回的是 JSON 编码后的字符串
+        val token = "t" + (++dispatchSeq)
+        pendingDispatch[token] = cb
+        eval("__lxDispatch(${quote(name)}, ${quote(dataJson)}, ${quote(token)})") { ret ->
             val clean = ret?.removeSurrounding("\"")?.replace("\\\"", "\"")?.replace("\\\\", "\\")
-            cb(clean)
+            if (clean == "__ASYNC__") return@eval   // 等 onAsyncResult 回调
+            pendingDispatch.remove(token)?.invoke(clean)
         }
     }
 
