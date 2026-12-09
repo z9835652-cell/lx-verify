@@ -91,13 +91,16 @@ class MainActivity : AppCompatActivity() {
             append("先点①加载插件")
             return
         }
-        val src = engine.sources.keys.firstOrNull() ?: run {
+        val all = engine.sources.keys.toList()
+        append("可用音源: ${all.joinToString()}")
+        val src = all.firstOrNull() ?: run {
             append("没有可用音源")
             return
         }
+        append("本次使用: $src")
         append("──────── 调用 $action ────────")
         val info = if (action == "search") {
-            """{"source":"$src","action":"search","info":{"keyword":"测试","page":1,"type":"music"}}"""
+            """{"source":"$src","action":"search","info":{"keyword":"天后","page":1,"type":"music"}}"""
         } else {
             """{"source":"$src","action":"musicUrl","info":{"type":"music","musicInfo":{"songmid":"test123","name":"测试歌曲","singer":"测试歌手"}}}"""
         }
