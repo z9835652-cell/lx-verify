@@ -1,46 +1,44 @@
 package moe.lxverify
 
-import android.content.Context
+import android.annotation.SuppressLint
+import android.app.Activity
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
-import androidx.javascriptengine.JavaScriptSandbox
+import android.webkit.ValueCallback
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * LX 插件引擎：用 androidx.javascriptengine 执行落雪格式（globalThis.lx）的音源脚本。
+ * LX 插件引擎（WebView 方案）。
  *
- * 桥接模型：
- *   JS 侧 lx.send()    → AndroidBridge.onSend()    → 交给宿主（拿到 inited / 结果）
- *   JS 侧 lx.request() → AndroidBridge.onRequest() → OkHttp 发出去 → __lxReqDone 回填
- *   宿主主动调 handler → __lxDispatch(name, json)
+ * 为什么不用 androidx.javascriptengine：
+ *   它的 JavaScriptIsolate 只有 evaluateJavaScriptAsync，没有 addJavascriptInterface，
+ *   JS 无法回调 Java，而落雪插件必须能回调（lx.request / lx.send）。
+ *
+ * WebView 方案：
+ *   addJavascriptInterface 提供 AndroidBridge，evaluateJavascript 双向调用，
+ *   并且 WebView 的 JS 引擎支持 ES6+（解构、箭头函数、Promise），插件语法能直接用。
  */
-class LxEngine(private val context: Context) {
+class LxEngine(private val activity: Activity) {
 
     var log: (String) -> Unit = { Log.d("LxEngine", it) }
 
-    private var sandbox: JavaScriptSandbox? = null
-    private var jsContext: androidx.javascriptengine.JavaScriptIsolate? = null
+    private var web: WebView? = null
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
-    /** 插件声明支持的音源，key 是 source 名 */
-    @Volatile
-    var sources: MutableMap<String, SourceInfo> = mutableMapOf()
-
-    @Volatile
-    var inited: Boolean = false
-
-    data class SourceInfo(val name: String, val qualitys: List<String>, val actions: List<String>)
-
-    /** 最近一次请求的状态，用来确认桥接是否工作 */
-    @Volatile
-    var lastRequestInfo: String = ""
+    @Volatile var sources: MutableMap<String, List<String>> = mutableMapOf()
+    @Volatile var inited = false
+    @Volatile var ready = false
 
     private fun glue(): String = """
 (function(){
@@ -52,17 +50,11 @@ class LxEngine(private val context: Context) {
   globalThis.lx = {
     version: '2.0.0',
     env: 'mobile',
-    EVENT_NAMES: {
-      request: 'request',
-      inited: 'inited',
-      updateAlert: 'updateAlert'
-    },
+    EVENT_NAMES: { request: 'request', inited: 'inited', updateAlert: 'updateAlert' },
     currentScriptInfo: { name: 'verify', version: '1.0', rawScript: '' },
     on: function(name, fn) { handlers[name] = fn; },
     send: function(name, data) {
-      try {
-        AndroidBridge.onSend(name, JSON.stringify(data === undefined ? null : data));
-      } catch(e) {}
+      try { AndroidBridge.onSend(name, JSON.stringify(data === undefined ? null : data)); } catch(e) {}
     },
     request: function(url, options, callback) {
       var id = 'r' + (++reqSeq);
@@ -88,7 +80,7 @@ class LxEngine(private val context: Context) {
     try {
       var data = dataJson ? JSON.parse(dataJson) : null;
       var ret = fn(data);
-      if (ret && typeof ret.then === 'function') return '__ASYNC__';
+      if (ret && typeof ret.then === 'function') return '__PROMISE__';
       return JSON.stringify(ret === undefined ? null : ret);
     } catch(e) {
       return '__ERROR__' + String(e);
@@ -102,40 +94,39 @@ class LxEngine(private val context: Context) {
     if (errMsg) cb(new Error(errMsg), null);
     else cb(null, { statusCode: 200, body: body, headers: {} });
   };
+
+  globalThis.__lxReady = true;
 })();
 """.trimIndent()
 
     inner class Bridge {
         @JavascriptInterface
         fun onSend(name: String?, data: String?) {
-            log("← send($name): ${data?.take(300)}")
-            if (name == "inited") {
-                parseInited(data)
-            }
+            log("← send($name) ${data?.take(200) ?: ""}")
+            if (name == "inited") parseInited(data)
         }
 
         @JavascriptInterface
         fun onRequest(id: String?, url: String?, optionsJson: String?) {
             val reqId = id ?: return
             val target = url ?: return
-            lastRequestInfo = "请求 $target"
-            log("← request($target)")
+            log("← request $target")
             Thread {
                 try {
                     val opt = optionsJson ?: "{}"
                     val method = Regex("\"method\"\\s*:\\s*\"(\\w+)\"")
                         .find(opt)?.groupValues?.get(1) ?: "GET"
                     val bodyText = Regex("\"body\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-                        .find(opt)?.groupValues?.get(1)?.replace("\\n", "\n")?.replace("\\\"", "\"")
+                        .find(opt)?.groupValues?.get(1)
                     val rb = if (method.equals("POST", true) && bodyText != null)
-                        bodyText.toRequestBody(null) else null
+                        bodyText.replace("\\n", "\n").toRequestBody(null) else null
                     val req = Request.Builder().url(target).method(method.uppercase(), rb).build()
                     http.newCall(req).execute().use { resp ->
                         val body = resp.body?.string() ?: ""
-                        evaluate("__lxReqDone(${quote(reqId)}, '', ${quote(body)})")
+                        eval("__lxReqDone(${quote(reqId)}, '', ${quote(body)})", null)
                     }
                 } catch (e: Exception) {
-                    evaluate("__lxReqDone(${quote(reqId)}, ${quote(e.message ?: "error")}, '')")
+                    eval("__lxReqDone(${quote(reqId)}, ${quote(e.message ?: "err")}, '')", null)
                 }
             }.start()
         }
@@ -156,41 +147,53 @@ class LxEngine(private val context: Context) {
         return sb.append("\"").toString()
     }
 
-    fun evaluate(script: String): String? {
-        return try {
-            jsContext?.evaluateJavaScriptAsync(script)?.get()
-        } catch (e: Exception) {
-            log("evaluate 失败: ${e.message}")
-            null
+    @SuppressLint("SetJavaScriptEnabled")
+    fun prepare() {
+        if (web != null) return
+        val w = WebView(activity)
+        w.settings.javaScriptEnabled = true
+        w.settings.domStorageEnabled = true
+        w.settings.allowFileAccess = true
+        w.settings.mediaPlaybackRequiresUserGesture = false
+        w.setBackgroundColor(0)
+        w.addJavascriptInterface(Bridge(), "AndroidBridge")
+        w.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                ready = true
+                log("WebView 就绪")
+            }
+        }
+        // 放进布局但不可见，保证 JS 正常运行
+        val lp = ViewGroup.LayoutParams(1, 1)
+        activity.addContentView(w, lp)
+        w.loadDataWithBaseURL(null, "<!doctype html><html><body></body></html>", "text/html", "utf-8", null)
+        web = w
+    }
+
+    private fun eval(script: String, cb: ValueCallback<String>?) {
+        activity.runOnUiThread {
+            try { web?.evaluateJavascript(script, cb) } catch (e: Exception) { log("eval 失败: ${e.message}") }
         }
     }
 
     fun start(pluginJs: String, onDone: (Boolean, String) -> Unit) {
+        prepare()
+        // 等 WebView 就绪
         Thread {
-            try {
-                log("创建 JavaScriptSandbox…")
-                val sb = JavaScriptSandbox.createConnectedInstanceAsync(context).get()
-                sandbox = sb
-                val ctx = sb.createContext().get()
-                jsContext = ctx
-                log("沙箱就绪，注入桥接…")
+            var waited = 0
+            while (!ready && waited < 8000) { Thread.sleep(200); waited += 200 }
+            if (!ready) { activity.runOnUiThread { onDone(false, "WebView 没起来") }; return@Thread }
 
-                ctx.addJavascriptInterface(Bridge(), "AndroidBridge")
-                evaluate(glue())
-                log("胶水注入完成，加载插件…")
-
-                ctx.evaluateJavaScriptAsync(pluginJs).get()
-                log("插件已执行")
-
-                Thread.sleep(800)
-                if (!inited) {
-                    onDone(false, "插件没有发 inited，可能是协议没对上")
-                } else {
-                    onDone(true, "插件已注册 ${sources.size} 个音源: ${sources.keys.joinToString()}")
+            eval(glue()) {
+                eval(pluginJs) {
+                    Thread {
+                        Thread.sleep(900)
+                        activity.runOnUiThread {
+                            if (inited) onDone(true, "插件注册了 ${sources.size} 个音源: ${sources.keys.joinToString()}")
+                            else onDone(false, "插件没有发 inited，协议可能没对上")
+                        }
+                    }.start()
                 }
-            } catch (e: Throwable) {
-                log("启动失败: ${e.javaClass.simpleName}: ${e.message}")
-                onDone(false, "${e.javaClass.simpleName}: ${e.message}")
             }
         }.start()
     }
@@ -198,36 +201,39 @@ class LxEngine(private val context: Context) {
     private fun parseInited(data: String?) {
         if (data == null) return
         try {
-            val json = org.json.JSONObject(data)
+            val json = JSONObject(data)
             val srcObj = json.optJSONObject("sources") ?: return
-            val map = mutableMapOf<String, SourceInfo>()
+            val map = mutableMapOf<String, List<String>>()
             for (key in srcObj.keys()) {
                 val s = srcObj.optJSONObject(key) ?: continue
                 val qs = s.optJSONArray("qualitys")
-                val acts = s.optJSONArray("actions")
-                map[key] = SourceInfo(
-                    name = s.optString("name", key),
-                    qualitys = if (qs != null) (0 until qs.length()).map { qs.optString(it) } else emptyList(),
-                    actions = if (acts != null) (0 until acts.length()).map { acts.optString(it) } else emptyList()
-                )
+                map[key] = if (qs != null) (0 until qs.length()).map { qs.optString(it) } else emptyList()
             }
             sources = map
             inited = true
-            log("✓ 解析到音源: $map")
+            log("✓ 音源: ${map.keys.joinToString()}")
         } catch (e: Exception) {
             log("解析 inited 失败: ${e.message}")
         }
     }
 
-    /** 主动调用插件注册的 handler */
-    fun dispatch(name: String, dataJson: String): String? {
-        return evaluate("__lxDispatch(${quote(name)}, ${quote(dataJson)})")
+    /** 异步派发给插件 */
+    fun dispatch(name: String, dataJson: String, cb: (String?) -> Unit) {
+        eval("__lxDispatch(${quote(name)}, ${quote(dataJson)})") { ret ->
+            // evaluateJavascript 返回的是 JSON 编码后的字符串
+            val clean = ret?.removeSurrounding("\"")?.replace("\\\"", "\"")?.replace("\\\\", "\\")
+            cb(clean)
+        }
     }
 
     fun destroy() {
-        try { jsContext?.close() } catch (_: Exception) { }
-        try { sandbox?.close() } catch (_: Exception) { }
-        jsContext = null
-        sandbox = null
+        activity.runOnUiThread {
+            try {
+                web?.removeJavascriptInterface("AndroidBridge")
+                (web?.parent as? ViewGroup)?.removeView(web)
+                web?.destroy()
+            } catch (_: Exception) { }
+            web = null
+        }
     }
 }
